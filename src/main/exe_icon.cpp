@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "exe_icon.h"
 #include <windows.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -140,7 +141,9 @@ void EmbedGameIcon(const std::filesystem::path& icon_png) {
         if (!MoveFileExW(copy.c_str(), exe.c_str(), 0)) {
             MoveFileExW(old.c_str(), exe.c_str(), 0);
             DeleteFileW(copy.c_str());
+            return;
         }
+        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, exe.c_str(), nullptr);
     } catch (...) {}
 }
 } // namespace Gow3
