@@ -40,8 +40,6 @@ constexpr s64 VrrGridFilter = 16;
 /// Time between the 95th percentile of the production times and the present.
 constexpr s64 VrrMarginNs = 1'000'000;
 constexpr u32 VrrMinSamples = 16;
-/// A latch this close to a whole number of vblanks after the one before keeps the vblank cadence.
-constexpr s64 VrrCadenceToleranceNs = 300'000;
 /// More latches off that cadence than this among the last 32: the frames flip as submitted at the game's own pace (flip rate
 /// 0, a game slower than the vblank), with no grid to even out; each goes out as soon as it is ready.
 constexpr int VrrMaxOffCadence = 4;
@@ -113,10 +111,10 @@ DisplayPacer::Stats DisplayPacer::TakeStats() {
 }
 
 DisplayPacer::Result DisplayPacer::AddSample(const s64 latch_ns, const s64 ready_ns,
-                                             const s64 display_ns) {
+                                             const s64 submitted_ns, const s64 display_ns) {
     ++stat_samples;
     const s64 frame_production = std::max<s64>(ready_ns - latch_ns, 0);
-    const s64 frame_slack = std::max<s64>(display_ns - std::max(ready_ns, latch_ns), 0);
+    const s64 frame_slack = std::max<s64>(display_ns - submitted_ns, 0);
     const s64 latency = display_ns - latch_ns;
     production[index] = frame_production;
     index = (index + 1) % Window;
@@ -208,72 +206,48 @@ VrrPacer::VrrPacer(const s64 vblank_period_ns_) : vblank_period_ns{vblank_period
 
 void VrrPacer::Reset() {
     grid_ns = 0;
-    planned_present_ns = 0;
+    submitted_ns = 0;
     count = 0;
     index = 0;
-    miss_boost_ns = 0;
     last_latch_ns = 0;
     off_cadence = 0;
-    too_slow = false;
 }
 
-VrrPacer::Schedule VrrPacer::Plan(const s64 latch_ns) {
-    if (last_latch_ns != 0 && latch_ns > last_latch_ns) {
-        const s64 d = latch_ns - last_latch_ns, ticks = (d + vblank_period_ns / 2) / vblank_period_ns;
-        off_cadence = off_cadence << 1 | u32(ticks < 1 || std::abs(d - ticks * vblank_period_ns) > VrrCadenceToleranceNs);
-    }
-    last_latch_ns = latch_ns;
-    if (too_slow || std::popcount(off_cadence) > VrrMaxOffCadence) return {.free = true};
-
-    // Frames latch on vblanks, one or several apart. The grid follows the latches slowly, so the
-    // wake-up jitter of single vblanks averages out; a latch off the grid starts a new one.
-    if (grid_ns != 0 && latch_ns > grid_ns) {
-        const s64 ticks = (latch_ns - grid_ns + vblank_period_ns / 2) / vblank_period_ns;
+s64 VrrPacer::Plan(const s64 latch_ns, const bool variable) {
+    if (last_latch_ns && (latch_ns <= last_latch_ns || latch_ns - last_latch_ns > MaxIntervalNs)) Reset();
+    if (last_latch_ns) {
+        const s64 gap = latch_ns - last_latch_ns;
+        const s64 ticks = (gap + vblank_period_ns / 2) / vblank_period_ns;
+        const s64 tolerance = std::max<s64>(500'000, vblank_period_ns / 8);
+        off_cadence = (off_cadence << 1) | u32(!ticks || std::abs(gap - ticks * vblank_period_ns) > tolerance);
         const s64 predicted = grid_ns + ticks * vblank_period_ns;
         const s64 error = latch_ns - predicted;
-        grid_ns = ticks >= 1 && std::abs(error) < vblank_period_ns / 4
-                      ? predicted + error / VrrGridFilter
-                      : latch_ns;
+        grid_ns = ticks && std::abs(error) < vblank_period_ns / 4 ? predicted + error / VrrGridFilter : latch_ns;
     } else {
         grid_ns = latch_ns;
     }
-
-    const s64 max_delay = vblank_period_ns * 9 / 10;
-    s64 delay = 0;
-    if (count >= VrrMinSamples) {
-        std::array<s64, Window> sorted;
-        std::copy_n(production.begin(), count, sorted.begin());
-        const u32 k = (count * 95) / 100;
-        std::nth_element(sorted.begin(), sorted.begin() + k, sorted.begin() + count);
-        // The GPU cannot finish frames within a vblank: waiting for it would only add this thread's wake-up to each present,
-        // so the frames go out unpaced until the next reset. A full window judges it, after the display pacer had its samples.
-        if (sorted[k] + VrrMarginNs > max_delay && count == Window) {
-            too_slow = true;
-            return {.free = true};
-        }
-        delay = sorted[k] + VrrMarginNs + miss_boost_ns;
-        if (delay > max_delay) {
-            delay = 0;
-        }
-    }
-    planned_present_ns = grid_ns + delay;
-    return {.present_ns = planned_present_ns, .wait_limit_ns = grid_ns + max_delay};
+    last_latch_ns = latch_ns;
+    if (!variable && std::popcount(off_cadence) > VrrMaxOffCadence) return 0;
+    return grid_ns + vblank_period_ns * 9 / 10;
 }
 
-void VrrPacer::AddSample(const s64 ready_ns) {
-    const s64 max_delay = vblank_period_ns * 9 / 10;
-    production[index] =
-        ready_ns == 0 ? max_delay : std::clamp(ready_ns - grid_ns, s64{0}, max_delay);
+s64 VrrPacer::Ready(const s64 ready_ns) {
+    const s64 limit = vblank_period_ns * 9 / 10;
+    // A timeout or a late wakeup must not poison the next 64 frames.
+    if (ready_ns >= grid_ns + limit) return 0;
+    production[index] = std::max<s64>(0, ready_ns - grid_ns);
     index = (index + 1) % Window;
     count = std::min(count + 1, Window);
+    if (!submitted_ns || count < VrrMinSamples) return 0;
 
-    // A paced frame that finished after its present time went out late, and unevenly.
-    const bool paced = planned_present_ns > grid_ns;
-    if (paced && (ready_ns == 0 || ready_ns > planned_present_ns)) {
-        miss_boost_ns = std::min(miss_boost_ns + MissBoostStepNs, MaxMissBoostNs);
-    } else {
-        miss_boost_ns = std::max<s64>(miss_boost_ns - 2 * MissBoostDecayNs, 0);
-    }
+    std::array<s64, Window> sorted;
+    std::copy_n(production.begin(), count, sorted.begin());
+    const u32 k = count * 95 / 100;
+    std::nth_element(sorted.begin(), sorted.begin() + k, sorted.begin() + count);
+    const s64 target = grid_ns + std::min(limit, sorted[k] + VrrMarginNs);
+    const s64 next = submitted_ns + vblank_period_ns;
+    const s64 step = vblank_period_ns / 64;
+    return std::min(grid_ns + limit, std::clamp(target, next - step, next + step));
 }
 
 } // namespace Vulkan

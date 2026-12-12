@@ -158,7 +158,9 @@ struct Renderer::Impl {
     u32 family = 0;
     bool owned = true;              // instance and device are ours (offline), not the game window's
     std::mutex own_queue_lock;
-    std::mutex* queue_lock = &own_queue_lock;  // every queue operation, shared with the presenter when live
+    std::mutex* queue_lock = &own_queue_lock;  // renderer and presentation submissions
+    PresentationQueue* presentation = nullptr;
+    void WaitDeviceIdle();
 
     VkPhysicalDeviceMemoryProperties mem{};
     // Integrated GPU with VK_EXT_memory_budget: its device-local heap is a carve-out of the same RAM (1 GiB by default on the
@@ -267,7 +269,7 @@ struct Renderer::Impl {
     void TempDeviceReport(std::span<const VkQueueFamilyProperties> fp);
     void TempLost(const char* where, VkResult r);
     bool Init(bool validation, std::string& error);  // tools/framecap/offline_device.cpp
-    bool Setup(std::string& error);                  // vk_gpu.cpp: everything after the device
+    bool Setup(std::string& error, bool upload_on_main = false);  // vk_gpu.cpp: everything after the device
 
     // ---- Locks, stats counters and stall tracking (vk_gpu.cpp) ----
     // Recording threads: one lock per group of shared state, taken in this order when nested (res, then the others).

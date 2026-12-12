@@ -11,8 +11,8 @@ namespace Vulkan {
 /// Places the guest vblank so that each frame is ready shortly before the display takes it,
 /// instead of a whole refresh early.
 ///
-/// For every displayed guest frame it gets three host times: the vblank that latched the frame,
-/// the moment the GPU finished its presentation work and the moment the display took it. The
+/// The GPU completion measures production cost. Only time after the present request counts
+/// as a frame held by the display, excluding any deliberate wait by the presenter. The
 /// display runs on its own cadence when it takes frames on a fixed grid of refreshes and holds
 /// finished frames until the next one: a fixed refresh rate, or a variable one at its ceiling.
 /// The grid is the refresh period the window system reports, refined by the display times.
@@ -45,7 +45,7 @@ public:
     /// Refresh period the window system reports for the display; 0 when unknown.
     void SetNominalDisplayPeriod(s64 period_ns);
 
-    Result AddSample(s64 latch_ns, s64 ready_ns, s64 display_ns);
+    Result AddSample(s64 latch_ns, s64 ready_ns, s64 submitted_ns, s64 display_ns);
 
     void Reset();
 
@@ -91,57 +91,29 @@ private:
     s64 stat_corrections_ns{};
 };
 
-/// Evens out the frame times of a display that shows each frame as soon as it is presented
-/// (variable refresh).
-///
-/// Such a display takes a frame when the GPU finishes it, so the time the GPU needs for each
-/// frame, not the guest vblank, sets when the frames appear. The presentation thread instead
-/// waits for the GPU and presents each guest frame at a fixed delay after its vblank: the delay
-/// covers the production time of almost every frame, and a later frame goes out when it is done.
-/// The latch times carry the wake-up jitter of the vblank thread, so the delay counts from a
-/// smoothed grid of vblanks. Frames that flip off that grid (as submitted, at the game's own pace
-/// below the vblank rate) have nothing to even out: they go out as soon as they are ready. So do all frames while the GPU
-/// needs more than a vblank for them, as at high vblank rates.
-///
-/// Only the presentation thread uses it.
+/// Presentation thread only. Late frames go straight through. Resume pacing from the
+/// last actual present, steering gradually towards the production budget.
 class VrrPacer {
 public:
     explicit VrrPacer(s64 vblank_period_ns);
 
-    /// Present times of the frame latched at latch_ns.
-    struct Schedule {
-        /// Earliest time to present the frame.
-        s64 present_ns;
-        /// Latest time to wait for the GPU; later the frame goes out unfinished.
-        s64 wait_limit_ns;
-        /// The latches keep no vblank cadence: present now, without waiting.
-        bool free = false;
-    };
-
-    [[nodiscard]] Schedule Plan(s64 latch_ns);
-
-    /// Records when the GPU finished the frame of the last plan; 0 when it was not done by the
-    /// wait limit.
-    void AddSample(s64 ready_ns);
-
+    /// Zero skips the fence wait. Otherwise this is the absolute deadline for it.
+    [[nodiscard]] s64 Plan(s64 latch_ns, bool variable);
+    /// Record a successful fence wait and return the earliest present time.
+    [[nodiscard]] s64 Ready(s64 ready_ns);
+    void Submitted(s64 now) { submitted_ns = now; }
     void Reset();
 
 private:
     static constexpr u32 Window = 64;
-
     s64 vblank_period_ns;
-    /// Smoothed vblank time of the latest planned frame.
     s64 grid_ns{};
-    s64 planned_present_ns{};
+    s64 submitted_ns{};
     std::array<s64, Window> production{};
     u32 count{};
     u32 index{};
-    s64 miss_boost_ns{};
-    /// The latest latch, and which of the last 32 were off the vblank cadence.
     s64 last_latch_ns{};
     u32 off_cadence{};
-    /// The GPU needs more than a vblank for the frames; they go out unpaced until the next reset.
-    bool too_slow{};
 };
 
 } // namespace Vulkan

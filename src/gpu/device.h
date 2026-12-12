@@ -49,6 +49,18 @@ struct DynamicCaps {
 std::optional<ShaderPath> RequestedShaderPath(std::string* invalid = nullptr);
 DynamicCaps QueryDynamicCaps(VkPhysicalDevice pd);
 
+// Same family as graphics. The render and presentation submits share a timeline
+// under the graphics queue lock. Present itself can block independently.
+struct PresentationQueue {
+    VkQueue queue{};
+    bool upload_on_main = false;
+    VkSemaphore timeline{};
+    VkQueue last{};
+    u64 value{};
+    std::mutex present_mutex;
+    VkResult Submit(VkQueue target, VkSubmitInfo submit, VkFence fence);
+};
+
 // ---- Physical device queries and Vulkan 1.3 device creation ----
 // The renderer's queue family needs graphics, compute and sparse binding.
 bool QueueFamilySuitable(VkQueueFlags flags);
@@ -68,7 +80,7 @@ std::string MissingFeatures(VkPhysicalDevice pd);
 // `requested` receives each extension asked for, " (MISSING)" after those the device does not list.
 VkResult CreateDevice(VkPhysicalDevice pd, std::uint32_t family, std::span<const char* const> extensions, VkDevice* device,
                       bool* present_wait = nullptr, bool* reflex = nullptr, bool* unified_layouts = nullptr,
-                      std::string* requested = nullptr, DynamicCaps* caps = nullptr, AmdDepth2x* amd_depth_2x = nullptr, bool* fsr = nullptr);
+                      std::string* requested = nullptr, DynamicCaps* caps = nullptr, AmdDepth2x* amd_depth_2x = nullptr, bool* fsr = nullptr, PresentationQueue* presentation = nullptr);
 // TEMP fault (debug runs): a VK_EXT_device_address_binding_report message, searched when the device is lost.
 void TempAddressBinding(const VkDebugUtilsMessengerCallbackDataEXT* data);
 } // namespace Gpu
@@ -81,7 +93,8 @@ struct Device {
     VkSurfaceKHR surface; // the game window
     VkPhysicalDevice physical;
     VkDevice device;
-    VkQueue queue; // graphics queue that also presents to the window
+    VkQueue queue;
+    Gpu::PresentationQueue* presentation; // optional queue selection, queue is null on fallback
     u32 family;
     bool present_wait;
     bool reflex;

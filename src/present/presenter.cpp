@@ -42,6 +42,8 @@ struct Frame { VkCommandBuffer cmd; VkFence fence; VkSemaphore acquired; VkImage
 SDL_Window* window;
 VkDevice device;
 VkQueue queue;
+Gpu::PresentationQueue* presentation;
+std::mutex& PresentMutex() { return presentation ? presentation->present_mutex : Vulkan::QueueMutex(); }
 VkSurfaceFormatKHR format;
 std::optional<Hdr::Output> hdr;
 std::atomic<bool> display_allows_hdr{};
@@ -473,7 +475,7 @@ bool CreateSwapchain(std::string_view why) {
     {
         // The whole device idle, as vkDeviceWaitIdle did, but one queue at a time under its own lock (vkDeviceWaitIdle raced the
         // renderer's copy queues, which have their own locks): this queue, then the renderer's.
-        std::scoped_lock lock(Vulkan::QueueMutex());
+        std::scoped_lock lock(PresentMutex());
         Check(vkQueueWaitIdle(queue), "Idle queue before recreating the swapchain");
     }
     Check(VkResult(GpuThread::WaitRendererIdle()), "Idle renderer queues before recreating the swapchain");
@@ -702,6 +704,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
     u32 index{};
     auto* t = timing.load(std::memory_order_acquire);
     const bool take_latest = !offscreen && !cinematic && latch && fifo_available && t->DisplaySlowerThanGuest();
+    const auto acquire_start = std::chrono::steady_clock::now();
     if (!offscreen) {
         const auto acquired = t->Acquire(frame.acquired, take_latest ? fifo_available : VK_NULL_HANDLE, &index);
         if (Remake(acquired)) {
@@ -766,7 +769,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
     const bool probe = shown && probe_pipeline && Splash::NeedsFrameProbe();
     if (probe) vkCmdResetQueryPool(frame.cmd, probe_queries, slot, 1);
     // One barrier: the swapchain image (acquired at the color output stage) to a render target, the renderer's earlier
-    // writes to the display buffer (same queue) visible to the pass's texture reads, and the previous use of this frame's
+    // writes to the display buffer on a shared queue visible to the pass, and the previous use of this frame's
     // presentation filter state (storage) ordered before this one.
     constexpr VkPipelineStageFlags2 written = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
                                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
@@ -824,11 +827,12 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
         }
     }
     {
-        std::scoped_lock lock(Vulkan::QueueMutex());  // dialog font uploads use the queue
+        std::scoped_lock lock(PresentMutex());  // dialog font uploads use the queue
         ImGui::Core::Render(frame.cmd, queue);
     }
     vkCmdEndRendering(frame.cmd);
-    // Execution-only WAR order on the shared queue: future renderer writes to `frame.game` wait for our reads.
+    // Order future renderer writes after our reads. On separate queues the
+    // submission timeline carries this dependency across the queue boundary.
     const VkMemoryBarrier2 release_game{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT};
@@ -876,28 +880,28 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
         vkCmdPipelineBarrier2(frame.cmd, &release_dep);
     }
     vkEndCommandBuffer(frame.cmd);
+    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const VkSubmitInfo submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = offscreen ? 0u : 1u,
+        .pWaitSemaphores = &frame.acquired, .pWaitDstStageMask = &wait_stage, .commandBufferCount = 1,
+        .pCommandBuffers = &frame.cmd, .signalSemaphoreCount = offscreen ? 0u : 1u, .pSignalSemaphores = offscreen ? nullptr : &rendered[index]};
+    {
+        std::scoped_lock lock(Vulkan::QueueMutex());
+        Check(presentation ? presentation->Submit(queue, submit, frame.fence) : vkQueueSubmit(queue, 1, &submit, frame.fence),
+              "Submit presentation frame");
+    }
+    complete.Fire();
     if (offscreen) {
-        const VkSubmitInfo alone{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &frame.cmd};
-        {
-            std::scoped_lock lock(Vulkan::QueueMutex());
-            Check(vkQueueSubmit(queue, 1, &alone, frame.fence), "Submit screen capture");
-        }
-        complete.Fire();
         Check(vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX), "Wait for screen capture");
         if (do_screen_copy) capture_screen(screen_texel);
         return;
     }
-    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    const VkSubmitInfo submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
-        .pWaitSemaphores = &frame.acquired, .pWaitDstStageMask = &wait_stage, .commandBufferCount = 1,
-        .pCommandBuffers = &frame.cmd, .signalSemaphoreCount = 1, .pSignalSemaphores = &rendered[index]};
     const u64 id = t->ReflexActive() ? (guest_frame > present_id ? guest_frame : 0) : present_id + 1;
     if (id) present_id = id;
     const VkPresentIdKHR identity{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &id};
     const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = Vulkan::Get().present_wait ? &identity : nullptr, .waitSemaphoreCount = 1,
         .pWaitSemaphores = &rendered[index], .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index};
-    const VkResult presented = t->SubmitAndPresent(queue, submit, frame.fence, present, id, cinematic ? 0 : latch, Vulkan::QueueMutex(),
-                                                   [&] { complete.Fire(); });
+    const auto acquire_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t_acquired - acquire_start).count();
+    const VkResult presented = t->PaceAndPresent(queue, frame.fence, present, id, cinematic ? 0 : latch, acquire_ns, PresentMutex());
     if (do_screen_copy && screen_stage.ptr) {
         Check(vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX), "Wait for screen capture");
         capture_screen(screen_texel);
@@ -1254,10 +1258,11 @@ void Initialize(SDL_Window* sdl_window, const Config& config) {
     anti_aliasing = config.anti_aliasing;
     const auto& vk = Vulkan::Get();
     device = vk.device;
-    queue = vk.queue;
+    presentation = vk.presentation && vk.presentation->queue ? vk.presentation : nullptr;
+    queue = presentation ? presentation->queue : vk.queue;
     reflex_requested = config.nvidia_reflex;
     if (reflex_requested && !vk.reflex) Log("NVIDIA Reflex unavailable; using normal presentation pacing");
-    timing.store(new PresentationTiming(device, window, FramePeriodNs(config.fps), vk.present_wait, vk.reflex && reflex_requested), std::memory_order_release);
+    timing.store(new PresentationTiming(device, window, FramePeriodNs(config.fps), vk.present_wait, vk.reflex && reflex_requested, config.vrr), std::memory_order_release);
     const auto formats = SurfaceFormats();
     hdr = Hdr::Select(window, config, formats);
     display_allows_hdr.store(hdr.has_value(), std::memory_order_relaxed);

@@ -3,6 +3,8 @@
 #include "present/window.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <bit>
+#include <utility>
 #include <immintrin.h>
 #include <mutex>
 #include "orbis/common/thread.h"
@@ -12,8 +14,8 @@ namespace Gow3::Presenter {
 s64 PresentationTiming::Now() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-PresentationTiming::PresentationTiming(VkDevice d, SDL_Window* window, s64 period, bool supported, bool reflex)
-    : device(d), period(period), display(period), pacer(period) {
+PresentationTiming::PresentationTiming(VkDevice d, SDL_Window* window, s64 period, bool supported, bool reflex, bool vrr)
+    : device(d), period(period), variable(vrr), display(period), pacer(period) {
     UpdateDisplay(window);
     if (supported) wait_present = reinterpret_cast<PFN_vkWaitForPresentKHR>(vkGetDeviceProcAddr(device, "vkWaitForPresentKHR"));
     if (reflex) {
@@ -38,7 +40,7 @@ PresentationTiming::~PresentationTiming() {
 }
 void PresentationTiming::Attach(VkSwapchainKHR handle) {
     std::unique_lock lock(handle_mutex);
-    swapchain = handle; ++generation; pacer.Reset(); locked = false; correction = 0;
+    swapchain = handle; ++generation; pacer.Reset(); locked = false; congested = false; correction = 0;
     if (sleep_semaphore) {
         const VkLatencySleepModeInfoNV mode{.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV,
             .lowLatencyMode = VK_TRUE, .lowLatencyBoost = VK_TRUE};
@@ -117,64 +119,69 @@ VkResult PresentationTiming::Acquire(VkSemaphore semaphore, VkFence available, u
     std::scoped_lock guard(handle_mutex);
     return vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, semaphore, available, index);
 }
-VkResult PresentationTiming::Present(VkQueue queue, const VkPresentInfoKHR& info, std::mutex& queue_mutex) {
-    std::scoped_lock guard(handle_mutex);
-    std::scoped_lock queue_guard(queue_mutex);
-    return vkQueuePresentKHR(queue, &info);
-}
-VkResult PresentationTiming::SubmitAndPresent(VkQueue queue, const VkSubmitInfo& submit, VkFence fence, const VkPresentInfoKHR& present,
-                                               u64 id, s64 latch, std::mutex& queue_mutex, const std::function<void()>& on_submitted) {
-    VkResult result;
-    { std::scoped_lock guard(queue_mutex); result = vkQueueSubmit(queue, 1, &submit, fence); }
-    if (result != VK_SUCCESS) return result;
-    if (on_submitted) on_submitted();
-    const s64 ready = ReflexActive() ? 0 : Pace(fence, latch);
+VkResult PresentationTiming::PaceAndPresent(VkQueue queue, VkFence fence, const VkPresentInfoKHR& present,
+                                            u64 id, s64 latch, s64 acquire_ns, std::mutex& queue_mutex) {
+    const bool reflex = ReflexActive();
+    const s64 ready = reflex ? 0 : Pace(fence, latch, acquire_ns);
     Marker(id, VK_LATENCY_MARKER_PRESENT_START_NV);
-    result = Present(queue, present, queue_mutex);
+    VkResult result;
+    {
+        std::scoped_lock guard(handle_mutex);
+        s64 submitted;
+        {
+            std::scoped_lock queue_guard(queue_mutex);
+            submitted = Now();
+            result = vkQueuePresentKHR(queue, &present);
+        }
+        if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+            present_count.fetch_add(1, std::memory_order_release);
+            if (!reflex && latch) {
+                pacer.Submitted(submitted);
+                if (wait_present && id) {
+                    // Only the newest pending request matters after a stall.
+                    std::scoped_lock lock(mutex);
+                    pending = {generation, id, latch, ready, submitted};
+                    cv.notify_one();
+                }
+            }
+        }
+    }
     Marker(id, VK_LATENCY_MARKER_PRESENT_END_NV);
-    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) present_count.fetch_add(1, std::memory_order_release);
-    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) Presented(id, latch, ready);
     return result;
 }
-s64 PresentationTiming::Pace(VkFence fence, s64 latch) {
+s64 PresentationTiming::Pace(VkFence fence, s64 latch, s64 acquire_ns) {
     if (!latch) { pacer.Reset(); return 0; }
+    if (acquire_ns >= period / 2 || congested.load(std::memory_order_acquire)) return 0;
     if (locked.load(std::memory_order_acquire)) {
         pacer.Reset();
         if (vkWaitForFences(device, 1, &fence, VK_TRUE, u64(period)) == VK_SUCCESS) return Now();
-        locked = false; return 0;
+        locked = false;
+        return 0;
     }
-    const auto plan = pacer.Plan(latch);
-    if (plan.free) return 0;
-    const auto timeout = u64(std::max<s64>(plan.wait_limit_ns - Now(), 0));
-    const auto result = vkWaitForFences(device, 1, &fence, VK_TRUE, timeout);
+    const s64 deadline = pacer.Plan(latch, variable);
+    if (!deadline) return 0;
+    const auto timeout = u64(std::max<s64>(deadline - Now(), 0));
+    if (vkWaitForFences(device, 1, &fence, VK_TRUE, timeout) != VK_SUCCESS) return 0;
     const s64 ready = Now();
-    pacer.AddSample(result == VK_SUCCESS ? ready : 0);
-    if (result != VK_SUCCESS) return 0;
+    const s64 due = pacer.Ready(ready);
     constexpr s64 spin = 400'000;
-    if (plan.present_ns - ready > spin) Common::AccurateSleep(std::chrono::nanoseconds(plan.present_ns - ready - spin), nullptr, false);
-    while (Now() < plan.present_ns) _mm_pause();
+    if (due - ready > spin) Common::AccurateSleep(std::chrono::nanoseconds(due - ready - spin), nullptr, false);
+    while (due && Now() < due) _mm_pause();
     return ready;
-}
-void PresentationTiming::Presented(u64 id, s64 latch, s64 ready) {
-    if (!wait_present || !id || !latch || !ready || ReflexActive()) return;
-    std::scoped_lock guard(handle_mutex);
-    std::scoped_lock lock(mutex);
-    if (samples.size() == 128) samples.pop_front();
-    samples.push_back({generation, id, latch, ready}); cv.notify_one();
 }
 void PresentationTiming::Feedback(const std::stop_token& token) {
     Common::SetCurrentThreadName("GOW3 display timing");
-    u64 epoch{}; s64 last{};
+    u64 epoch{}; s64 last{}; u32 backlog{};
     while (!token.stop_requested()) {
         Sample sample;
-        { std::unique_lock lock(mutex); if (!cv.wait(lock, token, [&] { return !samples.empty(); })) return;
-          sample = samples.front(); samples.pop_front(); }
+        { std::unique_lock lock(mutex); if (!cv.wait(lock, token, [&] { return pending.id != 0; })) return;
+          sample = std::exchange(pending, {}); }
         const s64 timeout = Now() + 50'000'000;
         while (!token.stop_requested()) {
             {
                 std::scoped_lock guard(handle_mutex);
                 if (!swapchain || sample.generation != generation || ReflexActive()) break;
-                if (epoch != generation) { display.Reset(); epoch = generation; last = 0; }
+                if (epoch != generation) { display.Reset(); epoch = generation; last = 0; backlog = 0; }
                 display.SetNominalDisplayPeriod(nominal.load(std::memory_order_acquire));
                 const auto result = wait_present(device, swapchain, sample.id, 0);
                 if (result == VK_ERROR_DEVICE_LOST) {
@@ -184,13 +191,21 @@ void PresentationTiming::Feedback(const std::stop_token& token) {
                 const s64 shown = Now();
                 if (result != VK_TIMEOUT || shown >= timeout) {
                     if (result != VK_SUCCESS || shown - sample.latch > 250'000'000) {
-                        display.Reset(); locked = false; correction = 0; last = 0;
+                        display.Reset(); locked = false; correction = 0; congested = false; backlog = 0; last = 0;
                     } else {
-                        if (last && shown - last > 250'000'000) display.Reset();
+                        if (last && shown - last > 250'000'000) {
+                            display.Reset(); locked = false; correction = 0; backlog = 0;
+                        }
                         last = shown;
-                        const auto adjustment = display.AddSample(sample.latch, sample.ready, shown);
-                        locked.store(adjustment.locked, std::memory_order_release);
-                        correction.fetch_add(adjustment.correction_ns, std::memory_order_acq_rel);
+                        // Even an unpaced frame can show that the queue has drained.
+                        backlog = (backlog << 1) | u32(shown - sample.submitted >= period);
+                        const bool behind = std::popcount(backlog & 15u) >= 2;
+                        congested.store(behind, std::memory_order_release);
+                        if (!variable && sample.ready && !behind) {
+                            const auto adjustment = display.AddSample(sample.latch, sample.ready, sample.submitted, shown);
+                            locked.store(adjustment.locked, std::memory_order_release);
+                            correction.fetch_add(adjustment.correction_ns, std::memory_order_acq_rel);
+                        }
                     }
                     break;
                 }

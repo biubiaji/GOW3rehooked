@@ -32,6 +32,7 @@ struct TempTimer {
     }
 };
 struct AmdDepth2x;
+struct PresentationQueue;
 // A device created elsewhere (the game window's, through CreateDevice in device.h); `queue_lock` guards the shared queue.
 struct External {
     VkInstance instance;
@@ -41,6 +42,7 @@ struct External {
     std::uint32_t family;
     std::mutex* queue_lock;
     const AmdDepth2x* amd_depth_2x = nullptr;
+    PresentationQueue* presentation = nullptr;
 };
 
 // A render target's image (layout GENERAL), for presentation.

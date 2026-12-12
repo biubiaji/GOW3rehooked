@@ -662,7 +662,7 @@ void Renderer::Impl::DlaaEvaluate() {
     if (ngx && (!dlaa.feature || dlaa.feat_w != scene.w || dlaa.feat_h != scene.h || dlaa.feat_out_w != out_w || dlaa.feat_out_h != out_h || dlaa.feat_quality != perf ||
                 dlaa.feat_preset != preset_value)) {
         if (ngx->feature) {
-            { std::scoped_lock lock(*queue_lock); vkDeviceWaitIdle(dev); }
+            WaitDeviceIdle();
             ngx->release_feature(ngx->feature);
             ngx->feature = nullptr, dlaa.feature = false;
         }

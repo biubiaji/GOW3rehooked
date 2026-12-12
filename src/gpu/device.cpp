@@ -27,6 +27,7 @@
 namespace Gow3::Vulkan {
 namespace {
 Device context;
+Gpu::PresentationQueue presentation;
 std::mutex queue_mutex;
 #ifdef _WIN32
 bool AffectedAmdDepth2x(const VkPhysicalDeviceProperties& props, VkDriverId driver) {
@@ -249,9 +250,12 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool ngx, bool fsr) 
 #else
     (void)msaa_2x;
 #endif
+    const char* own = std::getenv("GOW3_PRESENT_OWN_QUEUE");
+    const bool separate = !own || std::string_view(own) != "0";
     const auto create = [&] {
         return Gpu::CreateDevice(context.physical, context.family, device_extensions, &context.device, &context.present_wait,
-                                 &context.reflex, &unified_layouts, &requested, &caps, amd_depth_2x, fsr ? &context.fsr : nullptr);
+                                 &context.reflex, &unified_layouts, &requested, &caps, amd_depth_2x, fsr ? &context.fsr : nullptr,
+                                 separate ? &presentation : nullptr);
     };
     VkResult created = create();
     if (created != VK_SUCCESS && context.ngx) {
@@ -285,6 +289,10 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool ngx, bool fsr) 
         caps.rasterization_samples, caps.alpha_to_coverage_enable, caps.color_blend_enable, caps.color_blend_equation, caps.color_write_mask));
     Log(std::format("Vulkan Unified Image Layouts: {}", unified_layouts ? "supported and enabled" : "not supported (disabled)"));
     vkGetDeviceQueue(context.device, context.family, 0, &context.queue);
+    context.presentation = separate ? &presentation : nullptr;
+    Log(std::format("Presentation: {} queue (family {}, {} graphics queues available)",
+                    presentation.queue ? "dedicated" : separate ? "shared" : "shared by request",
+                    context.family, Gpu::QueueFamilies(context.physical)[context.family].queueCount));
 }
 } // namespace Gow3::Vulkan
 #endif
@@ -478,6 +486,44 @@ std::optional<ShaderPath> RequestedShaderPath(std::string* invalid) {
 
 DynamicCaps QueryDynamicCaps(VkPhysicalDevice pd) { return QueryDynamicCaps(pd, DeviceExtensions(pd)); }
 
+// Keep the display buffer alive across the read on the other queue. Each switch
+// waits for the preceding signal. Consecutive signals on one queue are ordered.
+// Renderer: up to two binary waits and one retirement signal. Presenter: the
+// acquired image and a binary signal for the swapchain (neither for a capture).
+VkResult PresentationQueue::Submit(VkQueue target, VkSubmitInfo submit, VkFence fence) {
+    VkSemaphore waits[3], signals[2]{};
+    VkPipelineStageFlags stages[3];
+    u64 wait_values[3]{}, signal_values[2]{};
+    for (u32 i = 0; i < submit.waitSemaphoreCount; ++i) {
+        waits[i] = submit.pWaitSemaphores[i];
+        stages[i] = submit.pWaitDstStageMask[i];
+    }
+    if (last && last != target) {
+        const u32 i = submit.waitSemaphoreCount++;
+        waits[i] = timeline;
+        stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        wait_values[i] = value;
+    }
+    if (submit.signalSemaphoreCount) {
+        signals[0] = submit.pSignalSemaphores[0];
+        if (submit.pNext) signal_values[0] = static_cast<const VkTimelineSemaphoreSubmitInfo*>(submit.pNext)->pSignalSemaphoreValues[0];
+    }
+    signals[submit.signalSemaphoreCount] = timeline;
+    signal_values[submit.signalSemaphoreCount++] = value + 1;
+    const VkTimelineSemaphoreSubmitInfo sync{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
+        submit.waitSemaphoreCount, wait_values, submit.signalSemaphoreCount, signal_values};
+    submit.pNext = &sync;
+    submit.pWaitSemaphores = waits;
+    submit.pWaitDstStageMask = stages;
+    submit.pSignalSemaphores = signals;
+    const VkResult result = vkQueueSubmit(target, 1, &submit, fence);
+    if (result == VK_SUCCESS) {
+        ++value;
+        last = target;
+    }
+    return result;
+}
+
 bool QueueFamilySuitable(VkQueueFlags flags) {
     const VkQueueFlags want = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT;
     return (flags & want) == want;
@@ -585,7 +631,7 @@ std::string MissingFeatures(VkPhysicalDevice pd) {
 }
 
 VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* const> extensions, VkDevice* device, bool* present_wait, bool* reflex, bool* unified_layouts,
-                      std::string* requested, DynamicCaps* caps, AmdDepth2x* amd_depth_2x, bool* fsr) {
+                      std::string* requested, DynamicCaps* caps, AmdDepth2x* amd_depth_2x, bool* fsr, PresentationQueue* presentation) {
     const auto available = DeviceExtensions(pd);
     const DynamicCaps dc = QueryDynamicCaps(pd, available);
     if (caps) *caps = dc;
@@ -735,13 +781,18 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
             amd_depth_2x->sparse_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
         }
     }
-    const float prio[2]{1.0f, 1.0f};
+    const float prio[3]{1.0f, 1.0f, 1.0f};
     const auto fp = QueueFamilies(pd);
-    // The second queue (when the family has one) uploads the next frame while this one renders; two of the copy engine's
-    // (Setup prefers them).
-    VkDeviceQueueCreateInfo qci[2]{{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, family, std::min(2u, fp[family].queueCount), prio}};
+    const u32 available_queues = fp[family].queueCount;
+    const u32 cf = CopyFamily(fp);
+    // Without a copy engine, keep queue 1 for uploads if a third queue exists.
+    const u32 present_index = cf == ~0u && available_queues >= 3 ? 2 : 1;
+    bool dedicated = presentation && f12.timelineSemaphore && available_queues > present_index;
+    const u32 normal_count = std::min(2u, available_queues);
+    VkDeviceQueueCreateInfo qci[2]{{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, family,
+                                    dedicated ? present_index + 1 : normal_count, prio}};
     u32 queue_infos = 1;
-    if (const u32 cf = CopyFamily(fp); cf != ~0u) qci[queue_infos++] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, cf, std::min(2u, fp[cf].queueCount), prio};
+    if (cf != ~0u) qci[queue_infos++] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, cf, std::min(2u, fp[cf].queueCount), prio};
     VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR unified{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR};
     if (HasExtension(available, VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &unified};
@@ -821,11 +872,24 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
         ext.push_back(VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME), dci.enabledExtensionCount = (u32)ext.size(), dci.ppEnabledExtensionNames = ext.data();
         lizard_mr.pNext = f2.pNext, f2.pNext = &lizard_mr, lizard_mr_ci.pNext = dci.pNext, dci.pNext = &lizard_mr_ci, lizard_mr_on = true;
     }
-    const VkResult result = vkCreateDevice(pd, &dci, nullptr, device);
+    VkResult result = vkCreateDevice(pd, &dci, nullptr, device);
+    if (result != VK_SUCCESS && dedicated) {
+        dedicated = false;
+        qci[0].queueCount = 1;
+        result = vkCreateDevice(pd, &dci, nullptr, device);
+    }
+    if (result == VK_SUCCESS && dedicated) {
+        const VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
+        const VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+        if (vkCreateSemaphore(*device, &info, nullptr, &presentation->timeline) == VK_SUCCESS)
+            vkGetDeviceQueue(*device, family, present_index, &presentation->queue);
+    }
+    if (result == VK_SUCCESS && presentation)
+        presentation->upload_on_main = cf == ~0u && (qci[0].queueCount == 1 || (presentation->queue && present_index == 1));
     if (result != VK_SUCCESS && amd_depth_2x && (amd_depth_2x->disable_compression || amd_depth_2x->sparse_flags)) {
         *amd_depth_2x = {};
         Gow3::Log(std::format("AMD 2x depth: device creation failed with the workaround ({}). Retrying with standard features.", int(result)));
-        return CreateDevice(pd, family, extensions, device, present_wait, reflex, unified_layouts, requested, caps, nullptr, fsr);
+        return CreateDevice(pd, family, extensions, device, present_wait, reflex, unified_layouts, requested, caps, nullptr, fsr, presentation);
     }
     if (requested)
         for (const char* name : ext) *requested += std::format(" {}{}", name, HasExtension(available, name) ? "" : " (MISSING)");

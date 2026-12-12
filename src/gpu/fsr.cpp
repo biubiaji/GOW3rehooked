@@ -144,7 +144,7 @@ bool Renderer::Impl::FsrResolved(const Target& scene, bool gl_clip) {
     if (!f.context || f.desc.maxRenderSize.width != scene.w || f.desc.maxRenderSize.height != scene.h || f.desc.flags != flags ||
         f.created_with != f.wanted) {
         if (f.context) {
-            { std::scoped_lock lock(*queue_lock); vkDeviceWaitIdle(dev); }
+            WaitDeviceIdle();
             destroy_context(&f.context, nullptr);
             for (auto* t : {&dlaa.opaque, &dlaa.reactive})
                 if (t->img) graves.own.push_back(std::exchange(*t, {}));

@@ -174,7 +174,7 @@ thread_local Renderer::Impl::Prepared Renderer::Impl::prep;
 thread_local Renderer::Impl::Memo Renderer::Impl::memo;
 
 
-bool Renderer::Impl::Setup(std::string& error) {
+bool Renderer::Impl::Setup(std::string& error, bool upload_on_main) {
     LoadDeviceFunctions();
 
     const auto set_msaa = [&](const VkPhysicalDeviceLimits& l) {
@@ -226,7 +226,7 @@ bool Renderer::Impl::Setup(std::string& error) {
     if (copy_family != ~0u) {
         vkGetDeviceQueue(dev, copy_family, 0, &xfer);
         if (fp[copy_family].queueCount > 1 && !apu_paths) vkGetDeviceQueue(dev, copy_family, 1, &rbq);
-    } else if (fp[family].queueCount > 1) {
+    } else if (fp[family].queueCount > 1 && !upload_on_main) {
         vkGetDeviceQueue(dev, family, 1, &xfer);
     } else {
         xfer = queue, xfer_lock = queue_lock;
@@ -350,7 +350,7 @@ Renderer::~Renderer() {
     }
     d->pool_cv.notify_all();
     for (auto& t : d->threads) t.join();
-    vkDeviceWaitIdle(d->dev);
+    d->WaitDeviceIdle();
     for (int k = 0; k < 3; ++k) {  // the evicted textures not destroyed yet
         if (d->reaping.valid()) d->reaping.wait();
         d->Reap();
@@ -425,8 +425,9 @@ Renderer::~Renderer() {
 bool Renderer::Init(const External& e, std::string& error) {
     d->owned = false;
     d->inst = e.instance, d->pd = e.physical, d->dev = e.device, d->queue = e.queue, d->family = e.family, d->queue_lock = e.queue_lock;
+    d->presentation = e.presentation && e.presentation->queue ? e.presentation : nullptr;
     d->amd_depth_2x = e.amd_depth_2x ? *e.amd_depth_2x : AmdDepth2x{};
-    return d->Setup(error);
+    return d->Setup(error, e.presentation && e.presentation->upload_on_main);
 }
 void Renderer::SetTracker(std::function<bool(std::uint64_t, std::uint64_t)> track) { d->track = std::move(track); }
 void Renderer::SetReadObserver(void (*observe)(std::uint64_t, std::uint64_t)) { d->read_observer = observe; }
@@ -1870,6 +1871,14 @@ void Renderer::Impl::Retire() {
     }
 }
 
+void Renderer::Impl::WaitDeviceIdle() {
+    // The transfer queue uses either own_xfer_lock or queue_lock.
+    std::scoped_lock lock(*queue_lock, own_xfer_lock, rbq_lock);
+    std::unique_lock<std::mutex> present_lock;
+    if (presentation) present_lock = std::unique_lock(presentation->present_mutex);
+    vkDeviceWaitIdle(dev);
+}
+
 VkResult Renderer::WaitQueuesIdle() {
     Impl& r = *d;
     VkResult worst = VK_SUCCESS;
@@ -2454,7 +2463,10 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
             r.pending_binds.clear();
             if (r.temp_lost.load(std::memory_order_relaxed)) { r.Retire(); return; }
         }
-        temp_call = "submit", r.TempLost("submit", vkQueueSubmit(r.queue, 1, &si, rb_async ? VK_NULL_HANDLE : r.fence)), temp_call = nullptr;
+        const VkFence done = rb_async ? VK_NULL_HANDLE : r.fence;
+        temp_call = "submit";
+        r.TempLost("submit", r.presentation ? r.presentation->Submit(r.queue, si, done) : vkQueueSubmit(r.queue, 1, &si, done));
+        temp_call = nullptr;
         if (r.temp_lost.load(std::memory_order_relaxed)) { r.Retire(); return; }
     }
     if (rb_async) {
