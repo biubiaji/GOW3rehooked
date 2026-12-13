@@ -126,6 +126,9 @@ try {
     $env:VSCMD_SKIP_SENDTELEMETRY = '1'
     # The checkouts beside this one share the compiler cache.
     $env:SCCACHE_BASEDIRS = (Get-ChildItem -LiteralPath (Split-Path $Root) -Directory | ForEach-Object FullName) -join ';'
+    # Direct mode with basedirs hands one checkout's objects to another whose included files differ (GOW3's FFmpeg codec
+    # list reached fastnation's build); a server started without this keeps direct mode until restarted.
+    $env:SCCACHE_DIRECT = 'false'
     if (-not $env:SCCACHE_DIR -and $SdkDirectory) { $env:SCCACHE_DIR = "$SdkDirectory\sccache-cache" }
     if (-not $env:SCCACHE_CACHE_SIZE) { $env:SCCACHE_CACHE_SIZE = '50G' }
     if (-not $env:VULKAN_SDK -and $SdkDirectory) { $env:VULKAN_SDK = "$SdkDirectory\VulkanSDK" }
