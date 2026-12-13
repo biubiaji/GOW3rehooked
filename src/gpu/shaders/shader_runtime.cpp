@@ -359,7 +359,7 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
         const u32 w[2]{v != nullptr, v ? v[3] : 0};  // all BufferSpec reads
         put(w, v ? 2 : 1);
     }
-    if (!p.stencil_resolve && !stats.trace && n <= kInputs)
+    if (!p.stencil_resolve && !p.particle && !stats.trace && n <= kInputs)
         for (u32 i = 0; i < 4; ++i)
             if (const Recent& r = p.use->recent[p.use->order[i]];
                 r.in.size() == n && !std::memcmp(r.in.data(), inputs, n * 4) &&
@@ -374,7 +374,7 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
                 return out_mask = r.out_mask, r.s;
             }
     Specify(stage, p);
-    bool subs = false, keep = !stats.trace && n <= kInputs;
+    bool subs = false, keep = !p.particle && !stats.trace && n <= kInputs;
     slot_used.assign(p.slots->size(), {});
     slot_elems.assign(p.slots->size(), 0);
     // With an SR scene bias, texture/storage slots first (pass 0) and samplers after (pass 1): a sampler then knows
@@ -439,7 +439,7 @@ ShaderRef Renderer::Impl::Translated(Gcn::Stage stage, u64 prog, const CpuRead& 
     if (const auto* m = memo.Find(key)) return out_mask = m->second, m->first;
     // First use of this variant on the thread (translated now, found in the cache or made ready ahead by Discover or a
     // warm pass): kept as a recipe for the AOT.
-    if (!stats.trace && !p.in.probe && !p.in.boom) Recipes::Instance().Note(key, p.in, p.spec, ShaderCache::Instance().Contains(key));
+    if (!stats.trace && !p.in.probe && !p.in.boom && !p.in.coarse_fx) Recipes::Instance().Note(key, p.in, p.spec, ShaderCache::Instance().Contains(key));
     {
         std::shared_lock lock(prog_lock);
         if (found()) return memo[key] = {shaders.find(key)->second, out_mask}, shaders.find(key)->second;
@@ -533,6 +533,10 @@ bool Renderer::Impl::Identify(Gcn::Stage stage, u64 prog, const u32* user, const
         }
     p.spec.clear(), p.desc.clear(), p.fdesc.clear(), p.in = {}, p.rect = rect;
     p.motion_blur = stage == Gcn::Stage::Pixel && pm.hash == Gcn::MotionBlurCodeHash();
+    p.distortion = stage == Gcn::Stage::Pixel && pm.hash == Gcn::ParticleDistortionCodeHash();
+    p.particle = SetFragmentShadingRate && stage == Gcn::Stage::Pixel &&
+                 (p.distortion || pm.hash == Gcn::ParticleSoft1CodeHash() || pm.hash == Gcn::ParticleDiffuse1CodeHash() ||
+                  pm.hash == Gcn::ParticleSoft0CodeHash() || pm.hash == Gcn::ParticleDiffuse0CodeHash());
     p.stencil_resolve = stage == Gcn::Stage::Pixel && pm.hash == Gcn::MotionVectorResolveCodeHash();
     p.dof_composite = stage == Gcn::Stage::Pixel && pm.orb_hash == kDofCompositeOrbHash;
     p.linear_copy = stage == Gcn::Stage::Compute && pm.orb_hash == kLinearCopyCsOrbHash;
@@ -658,6 +662,7 @@ u64 TranslationKey(u64 program_key, const Gcn::Input& in, std::span<const Gcn::S
                                    ::Gpu::PieceHash::ShaderKey(&in.mrt_class, 16, key ^ in.ps_input_ena ^ (u64)in.ps_input_addr << 32 ^ in.col_format));
     if (in.blend_interlock) key = ::Gpu::PieceHash::ShaderKey(&in.blend_interlock, sizeof(in.blend_interlock), key);
     if (in.object_motion) key ^= 0x4f424a4d4f54494full + in.object_motion;
+    if (in.coarse_fx) key ^= 0x4658565253303031ull;
     if (in.no_storage_read_nofmt) key ^= 0x53544F524E4F5244ull;
     if (in.no_float_controls) key ^= 0x464C544354524C30ull;
     if (in.frag_scale) key = ::Gpu::PieceHash::ShaderKey(&in.frag_scale, sizeof(in.frag_scale), key ^ 0x4652414753434C45ull);

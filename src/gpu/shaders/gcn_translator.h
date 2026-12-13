@@ -44,6 +44,9 @@ inline std::uint64_t FogCompositeCodeHash() { return Gpu::PieceHash::UsesAes() ?
 inline std::uint64_t ParticleDistortionCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xbc027c52a0f99b41ull : 0xcfb699171cbda853ull; }
 inline std::uint64_t ParticleSoft1CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x2be83e9b3760e0d3ull : 0x27a0de0a3f150121ull; }
 inline std::uint64_t ParticleDiffuse1CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x1aa9f792f32d6f3full : 0xf71539b44336e0c4ull; }
+// The other particleSoft and particleDiffuse techniques: no shader patches, coarse shading only.
+inline std::uint64_t ParticleSoft0CodeHash() { return Gpu::PieceHash::UsesAes() ? 0xa2c0184fce88326bull : 0x6d8768ea6fc832aaull; }
+inline std::uint64_t ParticleDiffuse0CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x65449116bdd09149ull : 0x8c8c388e5f0fd7c8ull; }
 // R_FX particleMotionBlur, plain and alpha-clipped: velocity maps re-encoded linear -> sRGB right after the sample.
 inline std::uint64_t ParticleMotionBlurCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xbb48043be97c2147ull : 0xd8437f6998410e26ull; }
 inline std::uint64_t ParticleMotionBlurClipCodeHash() { return Gpu::PieceHash::UsesAes() ? 0x0d803ffe274b8fd3ull : 0xdfd220fec73a6789ull; }
@@ -95,6 +98,7 @@ struct Input {
     bool probe = false;  // VS diagnostics: the first invocation stores gl_Position and gl_VertexIndex at res[slots..+1]
     std::uint32_t probe_pc = ~0u;  // registers stored after this instruction instead of at the position export
     bool boom = false;  // VS counts exploded positions (first index, its loads, gl_Position) at res[slots..+1] (live)
+    bool coarse_fx = false;  // particle field, reconstructed at 1x1
     bool rect = false;  // VS expands a 3-vertex DI_PT_RECTLIST into a 4-vertex triangle strip: each vertex runs the program for the three corners
     bool no_storage_read_nofmt = false;  // GPU lacks shaderStorageImageReadWithoutFormat: keep image_load on Texture (OpImageFetch) instead of merging into Storage
     bool no_float_controls = false;      // GPU lacks shaderSignedZeroInfNanPreserveFloat32

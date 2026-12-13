@@ -386,6 +386,7 @@ Renderer::~Renderer() {
         if (p) vkDestroyPipeline(d->dev, p, nullptr);
     if (d->q_stat) vkDestroyQueryPool(d->dev, d->q_stat, nullptr), vkDestroyQueryPool(d->dev, d->q_occ, nullptr);
     d->DestroySmaa();
+    d->DestroyFx();
     d->DestroyDlaa();
     d->DestroyDisplayTargets();
     d->DestroyTextures();
@@ -737,8 +738,10 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     auto vs_pending = [&](bool all) {
         return std::any_of(draw_rts.begin(), draw_rts.begin() + vs_rts, [&](auto& u) { return In(hz.wv, u.first) || (all && (u.second || In(hz.w, u.first))); });
     };
+    const FxRun* fx = nullptr;
     auto begin = [&] {
-        const bool same = rendering && std::equal(color_view, color_view + 8, bound_color) && depth == bound_depth;
+        const bool same = rendering && std::equal(color_view, color_view + 8, bound_color) && depth == bound_depth &&
+                          (fx ? fx_run.Matches(*fx) : !fx_run.resolve);
         // A full barrier only where this draw depends on the passes since the last one: it samples a target they
         // wrote, or stores to one they sampled; a target they sampled or rendered to only needs the attachment barrier.
         // The open pass counts too: the tonemap samples the scene the bloom draw before it added to (tile-sized stale
@@ -777,6 +780,26 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         const auto da = depth_attachments(depth, load_clear);
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {rw, rh}}, ri.layerCount = 1, ri.colorAttachmentCount = color_count, ri.pColorAttachments = color_count ? ca : nullptr;
+        if (fx) {
+            // Scratch images are shared across command buffers. Discard after the previous resolve has sampled them.
+            VkImageMemoryBarrier2 barriers[2]{};
+            for (u32 k = 0; k < color_count; ++k) {
+                barriers[k] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr,
+                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                               VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                               fx->field[k], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                ca[k].imageView = fx->view[k];
+                ca[k].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                ca[k].clearValue = {};
+            }
+            const VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, color_count, barriers};
+            vkCmdPipelineBarrier2(cmd, &dependency);
+            ri.renderArea = fx->rect;
+            fx_run = *fx;
+            if (block_now) block_now->started = true;
+        }
         ri.pDepthAttachment = depth ? &da[0] : nullptr;
         ri.pStencilAttachment = depth && depth->stencil ? &da[1] : nullptr;
         if (prof)
@@ -1173,6 +1196,21 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         }
         for (u32 n = bs.unsupported; n; --n) Note("scaled MIN/MAX blend not representable");
     }
+    if (ps && prep.particle && samples == 1 && mode == 1 && !z_write && !stencil_eff && !db_clear && !clear_apart &&
+        !blend_mode && !bs.square && !(ctx[0x2DC] & 1) && !pred && query_next == ~0u && query_on == ~0u && !query_open &&
+        !stats.trace && !boom_on && !object_motion && draw_stored.empty()) {
+        static thread_local FxRun candidate;
+        candidate = {};
+        if (PrepareFx(candidate, cpu, ps, rw, rh, color_count, color_view, sc)) {
+            fx = &candidate;
+            bs.key[0] = ~0u;  // rebuild the guest blend state for the next draw
+            for (u32 k = 0; k < color_count; ++k) {
+                bs.mask[k] = 15;
+                bs.eq[k] = {VK_BLEND_FACTOR_SRC_ALPHA, fx->eq[k].dstColorBlendFactor, VK_BLEND_OP_ADD,
+                            VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD};
+            }
+        }
+    }
     FixedPipelineState raw_state{};
     CompiledPipeline pl{};
     if (caps.path != ShaderPath::Objects) {
@@ -1275,11 +1313,14 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         dyn.valid = true;
         vkCmdSetRasterizerDiscardEnable(cmd, VK_FALSE);
         if (caps.path == ShaderPath::Objects) {
+            if (SetFragmentShadingRate) ShadingRate(fx != nullptr);
             SetPolygonMode(cmd, VK_POLYGON_MODE_FILL);
             SetLogicOpEnable(cmd, VK_FALSE);
             SetVertexInput(cmd, 0, nullptr, 0, nullptr);
         }
     }
+    if (fx && !first && !dyn.coarse_fx) ShadingRate(true);
+    dyn.coarse_fx = fx != nullptr;
     if (caps.path == ShaderPath::Objects) {
         const VkShaderStageFlagBits stages[]{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
                                              VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT};

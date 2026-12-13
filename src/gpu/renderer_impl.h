@@ -234,6 +234,7 @@ struct Renderer::Impl {
     PFN_vkCmdSetColorWriteMaskEXT SetWriteMask = nullptr;
     PFN_vkCmdSetDepthClampEnableEXT SetDepthClamp = nullptr;
     PFN_vkCmdSetLogicOpEnableEXT SetLogicOpEnable = nullptr;
+    PFN_vkCmdSetFragmentShadingRateKHR SetFragmentShadingRate = nullptr;
     PFN_vkCmdSetDepthClipNegativeOneToOneEXT SetNegativeOneToOne = nullptr;
     PFN_vkCmdBeginConditionalRenderingEXT BeginConditional = nullptr;
     PFN_vkCmdEndConditionalRenderingEXT EndConditional = nullptr;
@@ -984,6 +985,7 @@ struct Renderer::Impl {
     struct Prepared {
         Gcn::Input in;
         bool motion_blur = false;
+        bool particle = false, distortion = false;
         bool velocity_resolve = false;
         bool stencil_resolve = false;
         bool dof_composite = false;
@@ -1316,6 +1318,7 @@ struct Renderer::Impl {
 
     // Graphics dynamic state recorded in the current command buffer: Draw emits only what changed (reset per Submit).
     struct DynState {
+        bool coarse_fx = false;
         bool valid = false, neg_one = false, bias_set = false, stencil_set = false;
         bool pushed = false;  // `push` holds the push constants (another layout's push clears it)
         Push push{};
@@ -1349,6 +1352,34 @@ struct Renderer::Impl {
         u32 unsupported;  // targets whose scaled MIN/MAX blend is not representable
     };
     static inline thread_local BlendState blend_memo{{~0u}};  // key[0] above any real one: none yet
+    struct FxField {
+        Tex image;
+        u32 element = 0;
+    };
+    struct FxRun {
+        VkShaderEXT resolve = VK_NULL_HANDLE;
+        VkRect2D rect{};
+        u32 count = 0;
+        VkImageView view[2]{};
+        VkImage field[2]{};
+        VkColorComponentFlags mask[2]{};
+        VkColorBlendEquationEXT eq[2]{};
+        struct Params {
+            u32 layers[2]{}, linear = 0, grab = 0, sampler = 0, map = 0, width = 0, height = 0;
+            u32 transform[4]{};
+            float bounds[4]{};
+        } pc;
+        bool Matches(const FxRun& other) const;
+    };
+    static thread_local FxRun fx_run;
+    std::unordered_map<u64, FxField> fx_fields;
+    VkSampler fx_linear = VK_NULL_HANDLE;
+    u32 fx_sampler = 0;
+    VkShaderEXT fx_resolve[2]{};
+    bool PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u32 w, u32 h, u32 count, const VkImageView* views, VkRect2D sc);
+    void ResolveFx();
+    void ShadingRate(bool coarse) const;
+    void DestroyFx();
     // Current dynamic rendering: color attachment views, depth target.
     static inline thread_local VkImageView bound_color[8]{};
     static inline thread_local const Target* bound_depth = nullptr;

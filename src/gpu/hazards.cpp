@@ -94,6 +94,7 @@ void Renderer::Impl::EndRendering(bool barrier) {
     if (rendering) {
         EndQuery();  // begun inside the pass
         vkCmdEndRendering(cmd);
+        if (fx_run.resolve) ResolveFx();
         TempLabelEnd(cmd);
         if (prof) ProfEnd(std::exchange(prof_pass, ~0u));
         rendering = false;

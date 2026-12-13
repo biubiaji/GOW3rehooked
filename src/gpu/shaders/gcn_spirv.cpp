@@ -832,7 +832,11 @@ Id Gen::Swizzle(Id v, u32 off) {
     const u32 lane = off & 3u;
     if (in.stage == Stage::Pixel && (off & 0x8000) && (off & 0xFF) == lane * 0x55u) {
         b.Capability(spv::CapabilityGroupNonUniformQuad);
-        return R(spv::OpGroupNonUniformQuadBroadcast, tU32, CU(spv::ScopeSubgroup), v, CU(lane));
+        const Id q = R(spv::OpGroupNonUniformQuadBroadcast, tU32, CU(spv::ScopeSubgroup), v, CU(lane));
+        if (!in.coarse_fx || !lane) return q;
+        // Neighbouring invocations are two pixels apart. Keep the guest's per-pixel UV gradients.
+        const Id q0 = Fu(R(spv::OpGroupNonUniformQuadBroadcast, tU32, CU(spv::ScopeSubgroup), v, CU(0u)));
+        return Uf(FAdd(q0, FMul(FSub(Fu(q), q0), CF(0.5f))));
     }
     const Id l = SubId();
     Id src;
@@ -1481,6 +1485,19 @@ void Gen::Mimg(const Inst& i) {
     default: { const Id x = fa(), y = fa(); coords = CubeDir(x, y, fa()); break; }
     }
     const Id level = lod ? fa() : (lz || (particle_distortion && i.pc == 64) || (particle_soft1 && i.pc == 30)) ? CF(0.f) : Id(0);
+    if (in.coarse_fx && particle_distortion && i.pc == 64) {
+        // Preserve only the displacement. The resolve reconstructs the undistorted grab UV at each pixel.
+        if (t.dim != Dim::D2 || unorm || spec[i.smp].unnormalized || !gFragCoord) return Fail("unexpected particle grab");
+        const Id fc = Ld(gFragCoord, tV4F);
+        const auto k = [&](u32 n) { return Fu(TableAt(res + u32(a.slots.size()) + n)); };
+        const Id u = FAdd(k(2), FMul(k(0), Extract(tF32, fc, 0)));
+        const Id v = FSub(CF(1.f), FAdd(k(3), FMul(k(1), Extract(tF32, fc, 1))));
+        const Id dx = FSub(Extract(tF32, coords, 0), u), dy = FSub(Extract(tF32, coords, 1), v);
+        const Id alpha = E(tF32, GLSLstd450FClamp, Fu(LdU(Vr(0))), CF(0.f), CF(1.f));
+        b.Do(spv::OpStore, OutVar(gOut, 0, tV4F), R(spv::OpCompositeConstruct, tV4F, dx, dy, CF(0.f), alpha));
+        mrt_mask |= 1;
+        return;
+    }
     if (clampv) a_next++;
     if ((unorm || spec[i.smp].unnormalized) && kind <= 2) {
         if (kind <= 1) {
@@ -1620,6 +1637,7 @@ void Gen::Exp(const Inst& i) {
             mrt_mask |= 2;
         }
         const u32 m = in.mrt_map[tgt];
+        if (in.coarse_fx) c[m >> 6 & 3] = E(tF32, GLSLstd450FClamp, c[m >> 6 & 3], CF(0.f), CF(1.f));
         b.Do(spv::OpStore, OutVar(gOut, tgt, V4(cls)), R(spv::OpCompositeConstruct, V4(cls), c[m & 3], c[m >> 2 & 3], c[m >> 4 & 3], c[m >> 6 & 3]));
         mrt_mask |= 1u << tgt;
     } else if (tgt == 8) {
@@ -1811,6 +1829,7 @@ void Gen::OneInst(const Inst& i, bool last, bool loop) {
         b.Do(spv::OpStore, OutVar(gParam, 2, tV4F), raw);
         params.insert(2);
     }
+    if (particle_distortion && in.coarse_fx && i.pc > 64) return;
     if (particle_distortion && distort_skip_srgb && i.pc >= 67 && i.pc <= 105) return;
     if (velocity_raw && i.pc >= velocity_encode && i.pc <= velocity_encode + 38) {
         if (i.pc == velocity_encode) for (u32 r = 1; r <= 3; ++r) St(Vr(r), LdU(Vr(r + 1)));
