@@ -2181,14 +2181,14 @@ const Renderer::Impl::Target* Renderer::Impl::GetTarget(u64 base, u32 pitch, u32
 }
 
 VkImageView Renderer::Impl::TargetAttachment(const Target& t, VkFormat fmt) {
-    u64 h = u64(uintptr_t(&t)) ^ (u64(u32(fmt)) * 0x9E3779B97F4A7C15ull);
+    u64 h = u64(uintptr_t(t.t.img)) ^ (u64(u32(fmt)) * 0x9E3779B97F4A7C15ull);
     if (h == ~0ull) h = 0;
     auto& m = Memos().target_attach;
-    if (const MemoAttach* e = m.Find(h); e && e->t == &t && e->fmt == fmt) return e->view;
+    if (const MemoAttach* e = m.Find(h); e && e->image == t.t.img && e->fmt == fmt) return e->view;
     std::scoped_lock res(res_lock);
     VkImageView& v = t.attach[fmt];
     if (!v) v = View(t.t.img, VK_IMAGE_VIEW_TYPE_2D, fmt, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, {}, t.t.usage);
-    if (v) m[h] = {&t, fmt, v};
+    if (v) m[h] = {t.t.img, fmt, v};
     return v;
 }
 
@@ -2960,12 +2960,14 @@ u32 Renderer::Impl::Texture(const u32* t, const Gcn::SlotSpec& spec, bool storag
             // SlotSpec::scaled takes the T#'s extent for the guest image's: a T# over part of it keeps the guest image.
             if (eff && ((t[2] & 0x3FFF) + 1 != rt->w || (t[2] >> 14 & 0x3FFF) + 1 != rt->h))
                 Note("SR: a T# over part of a redirected target reads its guest image"), eff = nullptr;
-            Target& use_rt = eff ? *const_cast<Target*>(eff) : *rt;
+            Target& use_rt = rt == dlaa.rotating_scene && !in_worker ? dlaa.output : eff ? *const_cast<Target*>(eff) : *rt;
             u64 sub = 0;
             const u32 e = TargetTexture(use_rt, t, kind, binding, sub);
             if (!e) return tex_keep = false, 0;
             if (eff) sub = storage ? 0 : kSrScaledSub;
-            tex_used = memo[key] = {nullptr, e, use_rt.t.img, sub, &use_rt}, draw_rts.push_back({use_rt.t.img, storage}), tex_sub = sub;
+            tex_used = {nullptr, e, use_rt.t.img, sub, &use_rt}, draw_rts.push_back({use_rt.t.img, storage}), tex_sub = sub;
+            if (rt->rotating) tex_keep = false;  // neither this memo nor Shader's Recent may pin one of the two images
+            else memo[key] = tex_used;
             return e;
         }
         if (!theirs && !stats.replay) {  // the game reused the memory: textures, until a target is drawn there again

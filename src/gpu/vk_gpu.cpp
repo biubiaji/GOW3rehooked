@@ -577,6 +577,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         if (const bool bgra = AmdGpu::MrtSwizzle(cb[4] >> 11 & 3, AmdGpu::DataFormat(cb[4] >> 2 & 0x1F)).Map(0) == 2;
             std::atomic_ref(color[k]->bgra).load(std::memory_order_relaxed) != bgra)
             std::atomic_ref(color[k]->bgra).store(bgra, std::memory_order_relaxed);
+        if (color[k] == dlaa.rotating_scene && !in_worker) color[k] = &dlaa.output;
         // DLSS SR: a redirected flip buffer's draw renders into its display target.
         if (sr_possible && !color[k]->depth && color[k]->samples == 1) {
             const Target* disp = nullptr;
@@ -833,12 +834,24 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         sc = {{ox, oy}, {(u32)std::max(0, ex - ox), (u32)std::max(0, ey - oy)}};
     };
 
+    // The draw triggering DLAA has already selected its attachments, but has yet to bind its textures.
+    auto evaluate = [&] {
+        DlaaEvaluate();
+        if (!dlaa.rotating_scene) return;
+        for (u32 k = 0; k < color_count; ++k)
+            if (color[k] == dlaa.rotating_scene) {
+                const VkFormat fmt = ColorFormat(ctx[0x318 + k * 15 + 4]);
+                color[k] = &dlaa.output;
+                color_view[k] = fmt == color[k]->fmt ? color[k]->t.view : TargetAttachment(*color[k], fmt);
+                if (!k && blend_mode && !(blend_element = TargetBlendElement(*color[k]))) blend_mode = 0;
+            }
+    };
     // DLAA/DLSS: if a draw is about to clear the resolved scene's depth before any post draw sampled the scene
     // (e.g. Power Up menu clearing depth before its UI), evaluate now while the scene and depth are still intact.
     if (db_clear && dlaa.pending.scene && dlaa.pending.depth && !block_now &&
         ((clear_apart && clear_apart->base == dlaa.pending.depth->base) || (depth && depth->base == dlaa.pending.depth->base))) {
         const Target* const eval_s = dlaa.pending.scene;
-        DlaaEvaluate();
+        evaluate();
         if (const Target* disp = Redirected(eval_s->base)) {
             bool swapped = false;
             for (u32 k = 0; k < 8; ++k)
@@ -933,7 +946,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         if ((ps_addr && (mode == 1 || ctx[0x203] & 0x41) && Identify(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], rect, prep) &&
              samples_scene()) ||
             (vs_addr && Identify(Gcn::Stage::Vertex, vs_addr, &sh[0x4C], cpu, sh[0x4A], sh[0x4B], rect_vs, prep) && samples_scene()))
-            eval_scene = dlaa.pending.scene, DlaaEvaluate();
+            eval_scene = dlaa.pending.scene, evaluate();
     }
     // SR: post-eval full-res ping-pong (DoF composite -> color grading -> HUD) redirects to output resolution, and
     // half-res motion blur (downsample + blur) redirects to half output resolution so 3:1/4:1 single-tap downsampling
@@ -1032,7 +1045,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     if (dlaa.pending.scene && !block_now &&
         std::any_of(draw_rts.begin(), draw_rts.end(), [&](const auto& use) { return use.first == dlaa.pending.scene->t.img; })) {
         eval_scene = dlaa.pending.scene;
-        DlaaEvaluate();
+        DlaaEvaluate(false);  // slots already point at the input: native AA must copy back
     }
     // The anchor draw resolved its attachments before the evaluation: point them at the display target instead,
     // with the render area and viewport/scissor scaled to it, and the hazards on the image actually used.
@@ -2465,8 +2478,13 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         }
         const VkFence done = rb_async ? VK_NULL_HANDLE : r.fence;
         temp_call = "submit";
-        r.TempLost("submit", r.presentation ? r.presentation->Submit(r.queue, si, done) : vkQueueSubmit(r.queue, 1, &si, done));
+        const VkResult result = r.presentation ? r.presentation->Submit(r.queue, si, done) : vkQueueSubmit(r.queue, 1, &si, done);
+        r.TempLost("submit", result);
         temp_call = nullptr;
+        if (r.dlaa.rotating_scene) {
+            if (result == VK_SUCCESS) r.CommitDlaaOutput();
+            else r.dlaa.rotating_scene = nullptr;
+        }
         if (r.temp_lost.load(std::memory_order_relaxed)) { r.Retire(); return; }
     }
     if (rb_async) {

@@ -2,10 +2,8 @@
 // Temporal AA (NVIDIA DLAA/DLSS or AMD FSR) on the scene: its resolve (SceneResolved in
 // smaa.cpp) records the inputs, and the evaluation runs at the first later draw that samples the scene
 // -- the post chain -- so the transparents and particles drawn in between are in the input and neither
-// post nor HUD enters the temporal history. The output is copied back into the scene target, so the
-// draws and the present that follow consume it. With an output size above the render size (SR),
-// the upscaler writes the host display target at output size and the scene's flip buffer is
-// redirected to it for the rest of the frame (BeginDisplayRedirect); only native AA copies back.
+// post nor HUD enters the temporal history. DLAA rotates the scene and output images after recording.
+// Super resolution writes the display target directly (BeginDisplayRedirect).
 //
 // NGX is loaded dynamically from the installed NVIDIA driver (the NGX core) and talks to the DLSS
 // feature library the core finds through the search paths given at initialization ($GOW3_DLSS_DIR,
@@ -432,9 +430,8 @@ void Renderer::Impl::DestroyDlaa() {
     Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
     if (dlaa.fsr) DestroyFsr();
     if (dlaa.mv.img) FreeImage(dlaa.mv);
-    if (dlaa.output.img) FreeImage(dlaa.output);
     if (dlaa.objects.t.img) FreeImage(dlaa.objects.t);
-    for (Target* m : {&dlaa.mb_src, &dlaa.mb_out}) {
+    for (Target* m : {&dlaa.output, &dlaa.mb_src, &dlaa.mb_out}) {
         for (auto v : m->owned_views) vkDestroyImageView(dev, v, nullptr);
         for (auto& [f, v] : m->attach)
             if (v && v != m->t.view) vkDestroyImageView(dev, v, nullptr);
@@ -596,7 +593,7 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
     dlaa.pending = {&scene, z, gl_clip};
 }
 
-void Renderer::Impl::DlaaEvaluate() {
+void Renderer::Impl::DlaaEvaluate(bool can_rotate) {
     const Dlaa::Pending p = std::exchange(dlaa.pending, {});
     const Target& scene = *p.scene;
     const Target* const z = p.depth;
@@ -615,18 +612,34 @@ void Renderer::Impl::DlaaEvaluate() {
     Target* display = nullptr;  // SR only, resolved after EndRendering below
     const u32 want_size = scene.w | scene.h << 16;
     bool fresh_images = false;
-    // The flip buffers differ in format (UNORM and SRGB images); the output is UNORM for both, so only the size matters.
-    if (dlaa.size != want_size || !dlaa.mv.img || (!sr && !dlaa.output.img)) {
-        for (Tex* t : {&dlaa.mv, &dlaa.output})
-            if (t->img) graves.own.push_back(*t), *t = {};
+    Target& output = dlaa.output;
+    const bool native = ngx && !sr_possible && !sr;
+    if (dlaa.size != want_size || !dlaa.mv.img || (!sr && !output.t.img)) {
+        if (dlaa.mv.img) graves.own.push_back(std::exchange(dlaa.mv, {}));
+        if (output.t.img) {
+            graves.views.insert(graves.views.end(), output.owned_views.begin(), output.owned_views.end());
+            for (auto [f, v] : output.attach)
+                if (v && v != output.t.view) graves.views.push_back(v);
+            for (auto [key, el] : output.views)
+                if (el) pending_elements.emplace_back(u32(key >> 44), el);
+            graves.own.push_back(output.t);
+            output = {};
+            std::atomic_ref(epoch).fetch_add(1, std::memory_order_release);
+        }
         constexpr VkImageUsageFlags kOut = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         dlaa.mv = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16_SFLOAT, scene.w, scene.h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
-        if (!sr)
-            dlaa.output = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, scene.w, scene.h, 1, 1,
-                                    VK_SAMPLE_COUNT_1_BIT, kOut, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
-        if (!dlaa.mv.img || (!sr && !dlaa.output.img)) {
+        if (!sr) {
+            output.fmt = VK_FORMAT_R8G8B8A8_UNORM;
+            if (native)
+                output.t = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, output.fmt, scene.w, scene.h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                                     kOut | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, true);
+            if (!output.t.img)
+                output.t = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, output.fmt, scene.w, scene.h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                                     kOut, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+        }
+        if (!dlaa.mv.img || (!sr && !output.t.img)) {
             Gow3::Log("Temporal AA disabled: image allocation failed");
             dlaa.on = false;
             return;
@@ -646,7 +659,7 @@ void Renderer::Impl::DlaaEvaluate() {
     EndRendering(true);  // the scene's writes before the reads below, and out of the open pass
     if (fresh_images) {
         ToGeneral(cmd, dlaa.mv.img, VK_IMAGE_ASPECT_COLOR_BIT);
-        if (!sr) ToGeneral(cmd, dlaa.output.img, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (!sr) ToGeneral(cmd, output.t.img, VK_IMAGE_ASPECT_COLOR_BIT);
     }
     if (sr) {
         display = DisplayTarget(scene);
@@ -774,7 +787,7 @@ void Renderer::Impl::DlaaEvaluate() {
         }
     }
     if (dlaa.fsr) {
-        if (!FsrEvaluate(scene, *z, sr ? display->t : dlaa.output, reset)) {
+        if (!FsrEvaluate(scene, *z, sr ? display->t : output.t, reset)) {
             dlaa.on = false;
             Barrier(cmd, true);
             return;
@@ -785,7 +798,8 @@ void Renderer::Impl::DlaaEvaluate() {
             Barrier(cmd, true);
             return;
         }
-        const VkImageView output_view = sr ? TargetAttachment(*display, VK_FORMAT_R8G8B8A8_UNORM) : dlaa.output.view;
+        const Target& dst = sr ? *display : output;
+        const VkImageView output_view = sr || dst.fmt != VK_FORMAT_R8G8B8A8_UNORM ? TargetAttachment(dst, VK_FORMAT_R8G8B8A8_UNORM) : dst.t.view;
         if (!output_view) {
             Barrier(cmd, true);
             return;
@@ -793,13 +807,11 @@ void Renderer::Impl::DlaaEvaluate() {
         NgxResource color = NgxImageResource(color_view, scene.t.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, scene.w, scene.h, false);
         NgxResource depth = NgxImageResource(dlaa.depth_view, z->t.img, VK_IMAGE_ASPECT_DEPTH_BIT, z->fmt, z->w, z->h, false);
         NgxResource motion = NgxImageResource(dlaa.mv.view, dlaa.mv.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R16G16_SFLOAT, scene.w, scene.h, false);
-        // SR: the display target at output size (no copy back; BeginDisplayRedirect below). DLAA: `output`, copied back.
-        NgxResource output = NgxImageResource(output_view, sr ? display->t.img : dlaa.output.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM,
-                                             sr ? display->w : scene.w, sr ? display->h : scene.h, true);
+        NgxResource result = NgxImageResource(output_view, dst.t.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, out_w, out_h, true);
         NgxSetP(ngx->params, "Color", &color);
         NgxSetP(ngx->params, "Depth", &depth);
         NgxSetP(ngx->params, "MotionVectors", &motion);
-        NgxSetP(ngx->params, "Output", &output);
+        NgxSetP(ngx->params, "Output", &result);
         NgxSetF(ngx->params, "Jitter.Offset.X", camera.jitter_x * float(scene.w) * 0.5f);
         NgxSetF(ngx->params, "Jitter.Offset.Y", -camera.jitter_y * float(scene.h) * 0.5f);
         NgxSetF(ngx->params, "Sharpness", 0.0f);
@@ -824,18 +836,45 @@ void Renderer::Impl::DlaaEvaluate() {
         dlaa.eval_fails = 0, ngx->problem.clear();
         TempLabelEnd(cmd);
     }
-    if (!sr) {  // Native AA copies back into the scene. SR already wrote the display target.
+    bool rotate = native && can_rotate && scene.samples == 1 && (scene.t.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+                  (output.t.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    if (rotate && output.fmt != scene.fmt) {
+        // NGX writes UNORM. Keep the guest target's original default view format across flips.
+        if (VkImageView view = TargetAttachment(output, scene.fmt)) {
+            output.attach[output.fmt] = output.t.view;
+            output.t.view = view, output.fmt = scene.fmt;
+        } else rotate = false;
+    }
+    if (rotate) {
+        // Only the serial tail sees this result. Earlier draws still need the input when the workers record them.
+        output.base = scene.base, output.w = scene.w, output.h = scene.h, output.pitch = scene.pitch, output.height = scene.height;
+        output.samples = 1;
+        dlaa.rotating_scene = const_cast<Target*>(&scene);
+        if (!std::exchange(dlaa.rotating_scene->rotating, true)) std::atomic_ref(epoch).fetch_add(1, std::memory_order_release);
+    } else if (!sr) {
         Barrier(cmd);
         const VkImageCopy ic{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {scene.w, scene.h, 1}};
-        vkCmdCopyImage(cmd, dlaa.output.img, VK_IMAGE_LAYOUT_GENERAL, scene.t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+        vkCmdCopyImage(cmd, output.t.img, VK_IMAGE_LAYOUT_GENERAL, scene.t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
     }
     if (sr) {
         Add(hz.w, display->t.img), Barrier(cmd, true);  // before what follows draws over or samples the display target
         BeginDisplayRedirect(scene);  // from here the scene's flip buffer stands redirected to the display target
     } else
-        Add(hz.w, scene.t.img), Barrier(cmd, true);  // before what follows draws over the scene or samples it
+        Add(hz.w, rotate ? output.t.img : scene.t.img), Barrier(cmd, true);
     dlaa.last_seq = camera.seq, dlaa.have_last = true, dlaa.evaluated = true;
     std::memcpy(dlaa.last_cur, camera.cur, sizeof(dlaa.last_cur));
     Gow3::DlaaCapture::jitter_ready.store(true, std::memory_order_relaxed);
 }
+
+void Renderer::Impl::CommitDlaaOutput() {
+    Target& scene = *std::exchange(dlaa.rotating_scene, nullptr);
+    Target& out = dlaa.output;
+    // Keep the guest address and lifetime stamps in place. Views and bindless elements follow their VkImage.
+    std::scoped_lock lock(targets_lock);
+    std::swap(scene.t, out.t);
+    scene.attach.swap(out.attach);
+    scene.views.swap(out.views);
+    scene.owned_views.swap(out.owned_views);
+}
+
 } // namespace Gpu

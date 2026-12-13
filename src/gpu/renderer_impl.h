@@ -530,6 +530,7 @@ struct Renderer::Impl {
         Tex storage_copy{};  // a dispatch's storage image when the driver gives the target's format none (Intel SRGB): copied in and back
         std::vector<VkImageView> owned_views;            // image views created for `views`
         bool display = false;                            // a DLSS SR display target: pitch/height hold the guest render size
+        bool rotating = false;                           // native DLAA: the image behind this target changes after evaluation
     };
     mutable std::mutex targets_lock;  // `targets` insertions vs FindTarget from other threads
     std::map<std::tuple<u64, u32, u32, VkFormat, u32>, Target> targets;
@@ -897,7 +898,7 @@ struct Renderer::Impl {
         const Target* t;
     };
     struct MemoAttach {
-        const Target* t = nullptr;
+        VkImage image = VK_NULL_HANDLE;
         VkFormat fmt = VK_FORMAT_UNDEFINED;
         VkImageView view = VK_NULL_HANDLE;
     };
@@ -1497,11 +1498,13 @@ struct Renderer::Impl {
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline motion = VK_NULL_HANDLE;          // dlaa/motion.comp: depth reprojection to render-pixel motion
         VkSampler point = VK_NULL_HANDLE;
-        Tex mv, output;                              // RG16F motion, RGBA8 UNORM DLAA output (both of the scene's size)
+        Tex mv;                                      // RG16F motion
+        Target output{};                             // native AA output, reusable as a color attachment for DLAA
+        Target* rotating_scene = nullptr;            // serial post draws use output until all earlier blocks have recorded
         Target objects{};                           // private second attachment of the game's VelocityPass
         u64 velocity_base = 0;                      // guest velocity target initialized in this submission (until the resolve)
         struct Pending {                            // the scene resolve awaiting its evaluation (scene null: none)
-            const Target* scene = nullptr;          // the targets themselves: views are memoized by Target address
+            const Target* scene = nullptr;
             const Target* depth = nullptr;
             bool gl_clip = false;
         } pending;
@@ -1545,9 +1548,9 @@ struct Renderer::Impl {
     static bool IsDlaaVelocityResolve(u64 shader);
     u16 DlaaMotionExport(Gcn::Stage stage, u64 shader) const;
     void DlaaUnknownVelocityDraw(u64 vs, u64 ps);  // logs once per pair: a VelocityPass draw whose object motion is lost
-    void DlaaEvaluate();  // the pending resolve, at the first draw that samples the scene (before the post chain)
-    // Right after the resolve draw (from SceneResolved): DlaaEvaluate's inputs (the resolved opaque scene in SR, then
-    // motion; NGX into `output`, copied back, or into the display target in SR).
+    void DlaaEvaluate(bool can_rotate = true);
+    void CommitDlaaOutput();
+    // SceneResolved records the inputs. Transparencies are added before DlaaEvaluate.
     void DlaaResolved(const Target& scene, const Target* bound, u64 db_base, bool gl_clip);
     bool DlaaResolveDraw(const CpuRead& cpu);  // the walk: is this draw the scene resolve (record it serially)?
     // The resolve's depth: not the depth buffer but an R32F target of the scene's size among draw_rts[from..] (the
